@@ -23,9 +23,23 @@ class DepthEstimator:
             mode=cv2.STEREO_SGBM_MODE_SGBM_3WAY,
         )
 
+        self._sgbm_right = None
+        self._wls = None
+        self._use_wls = False
+        try:
+            self._sgbm_right = cv2.ximgproc.createRightMatcher(self._sgbm)
+            self._wls = cv2.ximgproc.createDisparityWLSFilter(self._sgbm)
+            self._wls.setLambda(8000)
+            self._wls.setSigmaColor(1.5)
+            self._use_wls = True
+        except (cv2.error, AttributeError):
+            print("[深度] WLS 滤波器不可用，回退到原始 SGBM")
+
         self.disparity = None
         self.depth_map = None
         self.mask = None
+        self._depth_buf = None
+        self._mask_buf = None
 
     # ------------------------------------------------------------------
     def compute(self, grayL, grayR):
@@ -33,13 +47,29 @@ class DepthEstimator:
         f = self.cam.focal_px
         B = self.cam.baseline_mm
 
-        self.disparity = self._sgbm.compute(grayL, grayR).astype(np.float32) / 16.0
+        if self._use_wls:
+            dispL = self._sgbm.compute(grayL, grayR)
+            dispR = self._sgbm_right.compute(grayR, grayL)
+            self.disparity = self._wls.filter(dispL, grayL, None, dispR).astype(np.float32) / 16.0
+        else:
+            self.disparity = self._sgbm.compute(grayL, grayR).astype(np.float32) / 16.0
+
         self.mask = (self.disparity > MIN_DISP) & (self.disparity < NUM_DISP)
 
-        self.depth_map = np.zeros_like(self.disparity)
-        self.depth_map[self.mask] = f * B / self.disparity[self.mask]
-        self.depth_map[(self.depth_map < DEPTH_MIN) | (self.depth_map > DEPTH_MAX)] = 0
-        self.mask = self.depth_map > 0
+        if self._depth_buf is None or self._depth_buf.shape != self.disparity.shape:
+            self._depth_buf = np.zeros_like(self.disparity)
+            self._mask_buf = np.zeros(self.disparity.shape, dtype=bool)
+        else:
+            self._depth_buf.fill(0)
+            self._mask_buf.fill(False)
+
+        valid = self.mask
+        self._depth_buf[valid] = f * B / self.disparity[valid]
+        self._mask_buf[valid] = (self._depth_buf[valid] >= DEPTH_MIN) & (self._depth_buf[valid] <= DEPTH_MAX)
+        self._depth_buf[~self._mask_buf] = 0
+
+        self.depth_map = self._depth_buf
+        self.mask = self._mask_buf
 
         return self.disparity, self.depth_map, self.mask
 
@@ -54,26 +84,44 @@ class DepthEstimator:
             return self.depth_map[y, x]
         return -1
 
-    def depth_in_box(self, box):
+    def depth_in_box(self, box, method="median"):
         """
         获取检测框内物体深度。
         box: [x1, y1, x2, y2]
-        策略：取框底部中心 5x5 区域的中位数（底部更贴近物体真实位置）。
+        method: "median" — 取框内所有有效深度的中位数（默认，最稳健）
+                "closest" — 取框内最近点（10%分位数，适合避障）
+                "bottom_center" — 原策略，底部中心区域中位数
         """
         if self.depth_map is None:
             return -1
         x1, y1, x2, y2 = map(int, box)
-        # 底部中心
-        cx = (x1 + x2) // 2
-        by = y2
-        # 采样区域
-        rx = slice(max(cx - 4, 0), min(cx + 5, self.depth_map.shape[1]))
-        ry = slice(max(by - 10, 0), min(by + 2, self.depth_map.shape[0]))
-        roi = self.depth_map[ry, rx]
-        roi_mask = self.mask[ry, rx]
-        if roi_mask.any():
-            return float(np.median(roi[roi_mask]))
-        return -1
+        x1 = max(x1, 0)
+        y1 = max(y1, 0)
+        x2 = min(x2, self.depth_map.shape[1] - 1)
+        y2 = min(y2, self.depth_map.shape[0] - 1)
+        if x1 >= x2 or y1 >= y2:
+            return -1
+
+        if method == "bottom_center":
+            cx = (x1 + x2) // 2
+            by = y2
+            rx = slice(max(cx - 4, 0), min(cx + 5, self.depth_map.shape[1]))
+            ry = slice(max(by - 10, 0), min(by + 2, self.depth_map.shape[0]))
+            roi = self.depth_map[ry, rx]
+            roi_mask = self.mask[ry, rx]
+            if roi_mask.any():
+                return float(np.median(roi[roi_mask]))
+            return -1
+
+        roi = self.depth_map[y1:y2, x1:x2]
+        roi_mask = self.mask[y1:y2, x1:x2]
+        vals = roi[roi_mask]
+        if len(vals) == 0:
+            return -1
+
+        if method == "closest":
+            return float(np.percentile(vals, 10))
+        return float(np.median(vals))
 
     # ------------------------------------------------------------------
     def disparity_vis(self):

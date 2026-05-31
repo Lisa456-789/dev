@@ -38,6 +38,8 @@ class StereoAssistant:
         self.frame_count = 0
         self.fps = 0
         self.fps_timer = time.time()
+        self._track_history = {}   # {track_id: [(frame, dist_mm), ...]}
+        self._announced_trend = {} # {track_id: last_announced_trend}
 
     # ------------------------------------------------------------------
     def run(self, headless=False):
@@ -102,6 +104,8 @@ class StereoAssistant:
         finally:
             cv2.destroyAllWindows()
             self.cam.close()
+            if self.tts:
+                self.tts.close()
 
     # ------------------------------------------------------------------
     def _annotate(self, frame, detections):
@@ -123,15 +127,18 @@ class StereoAssistant:
         if self.quiet or self.tts is None:
             return
 
-        # 按距离排序（近的优先）
-        scored = []
+        # 清理过期 track 历史（避免内存泄漏）
+        active_ids = {det.track_id for det in detections if det.track_id is not None}
+        for tid in list(self._track_history.keys()):
+            if tid not in active_ids:
+                del self._track_history[tid]
+                self._announced_trend.pop(tid, None)
+
+        urgent = []
+        normal = []
+
         for det in detections:
             dist_mm = self.depth_est.depth_in_box(det.box)
-            scored.append((det, dist_mm))
-        scored.sort(key=lambda x: x[1] if x[1] > 0 else 99999)
-
-        announcements = []
-        for det, dist_mm in scored[:MAX_ANNOUNCE_PER_FRAME]:
             tid = det.track_id or f"{det.cls_name}_{int(det.box[0])}"
             now = time.time()
             if tid in self.last_announced:
@@ -140,27 +147,93 @@ class StereoAssistant:
             self.last_announced[tid] = now
 
             direction = self._direction(det.box)
-            dist_word = ""
-            if dist_mm > 0:
-                if dist_mm < ANNOUNCE_DISTANCE_NEAR:
-                    dist_word = "很近"
-                elif dist_mm > ANNOUNCE_DISTANCE_FAR:
-                    dist_word = "远处"
-                # 中间距离不加描述词
-            announcements.append(f"{direction}{dist_word}{det.cls_cn}")
+            dist_word = self._distance_word(dist_mm) if dist_mm > 0 else ""
+            trend = self._trend(det.track_id, dist_mm)
 
-        if announcements:
-            text = "，".join(announcements)
+            # 构造播报文本
+            if trend and dist_word:
+                text = f"{direction}{det.cls_cn}{trend}，{dist_word}"
+            elif trend:
+                text = f"{direction}{det.cls_cn}{trend}"
+            elif dist_word:
+                text = f"{direction}{dist_word}{det.cls_cn}"
+            else:
+                text = f"{direction}{det.cls_cn}"
+
+            is_danger = det.cls_name in ("person", "car", "motorcycle", "bicycle")
+            if is_danger and 0 < dist_mm < 500:
+                urgent.append(text)
+            else:
+                normal.append(text)
+
+        if urgent:
+            text = "，".join(urgent)
+            print(f"[播报-紧急] {text}")
+            self.tts.speak(text, priority=0)
+
+        if normal:
+            text = "，".join(normal[:MAX_ANNOUNCE_PER_FRAME])
             print(f"[播报] {text}")
-            self.tts.speak(text)
+            self.tts.speak(text, priority=2)
+
+    def _trend(self, track_id, current_dist):
+        """根据历史深度判断运动趋势：靠近中 / 远离中 / 空字符串。"""
+        if track_id is None or current_dist <= 0:
+            return ""
+
+        history = self._track_history.get(track_id, [])
+        history.append((time.time(), current_dist))
+        # 保留最近 2 秒的记录
+        history = [(t, d) for t, d in history if time.time() - t <= 2.0]
+        self._track_history[track_id] = history
+
+        if len(history) < 3:
+            return ""
+
+        first_dist = history[0][1]
+        last_dist = history[-1][1]
+        if first_dist <= 0 or last_dist <= 0:
+            return ""
+
+        # 深度减少 30% 以上 → 靠近；增加 30% 以上 → 远离
+        if last_dist < first_dist * 0.7:
+            trend = "靠近中"
+        elif last_dist > first_dist * 1.3:
+            trend = "远离中"
+        else:
+            return ""
+
+        # 防抖：趋势变化时才播报，避免来回跳
+        last_trend = self._announced_trend.get(track_id)
+        if last_trend == trend:
+            return ""
+        self._announced_trend[track_id] = trend
+        return trend
+
+    def _distance_word(self, mm):
+        if mm <= 0:
+            return ""
+        cm = mm / 10
+        if cm < 50:
+            return f"约{cm:.0f}厘米"
+        elif cm < 300:
+            s = f"约{cm/100:.1f}米"
+            return s.replace(".0米", "米")
+        else:
+            return "远处"
 
     def _direction(self, box):
         cx = (box[0] + box[2]) / 2 / FRAME_W
-        if cx < 0.33:
+        if cx < 0.20:
             return "左侧"
-        elif cx > 0.67:
+        elif cx < 0.40:
+            return "左前方"
+        elif cx < 0.60:
+            return "前方"
+        elif cx < 0.80:
+            return "右前方"
+        else:
             return "右侧"
-        return "前方"
 
 
 # ======================================================================

@@ -24,6 +24,7 @@ TTS_CACHE_DIR = os.path.join(BASE_DIR, "tts_cache")
 FRAME_W, FRAME_H = 640, 480
 CAM_LEFT = 0
 CAM_RIGHT = 1
+BASELINE_MM = 32.7   # 双目基线（硬件实测值）
 
 # ---- SGBM 视差参数 ----
 MIN_DISP = 0

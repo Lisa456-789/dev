@@ -7,7 +7,7 @@ import numpy as np
 import time
 import os
 from picamera2 import Picamera2
-from config import FRAME_W, FRAME_H, CAM_LEFT, CAM_RIGHT, CALIB_PATH
+from config import FRAME_W, FRAME_H, CAM_LEFT, CAM_RIGHT, CALIB_PATH, BASELINE_MM
 
 
 def _estimate_intrinsics():
@@ -32,7 +32,7 @@ class StereoCamera:
         self.cam_right.start()
         time.sleep(1.0)
 
-        self.baseline_mm = 60.0
+        self.baseline_mm = BASELINE_MM
         self.focal_px = 520.0
         self.mapLx = self.mapLy = self.mapRx = self.mapRy = None
         self._load_calibration()
