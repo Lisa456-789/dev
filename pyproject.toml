@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stereo-vision-assistant"
+version = "0.2.0"
+description = "Raspberry Pi stereo depth, YOLO detection and Chinese speech assistant"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "pygame>=2.5",
+    "pyttsx3>=2.90",
+    "ultralytics>=8.2",
+]
+
+[project.optional-dependencies]
+cloud = [
+    "baidu-aip>=4.16",
+    "alibabacloud-nls-python-sdk>=1.0.2",
+]
+vision = ["opencv-contrib-python>=4.8"]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+stereo-assistant = "stereo_assistant.cli:main"
+stereo-calibrate = "stereo_assistant.tools.calibrate:main"
+stereo-prebuild-tts = "stereo_assistant.tools.prebuild_tts_cache:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

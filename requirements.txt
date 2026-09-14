@@ -1,9 +1,2 @@
-numpy
-opencv-python
-picamera2
-ultralytics
-torch
-torchvision
-pygame
-pyttsx3
-baidu-aip
+# Raspberry Pi OS: first install python3-picamera2 and python3-opencv with apt.
+-e .[cloud]

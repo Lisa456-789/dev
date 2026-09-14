@@ -1,7 +1,21 @@
+# Python
 __pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
 .venv/
-.claude/
-tts_cache/*
-!.gitkeep
+
+# Local configuration
 .env
-*.pyc
+
+# Runtime output
+var/*
+!var/tts_cache/
+var/tts_cache/*
+!var/tts_cache/.gitkeep
+
+# Editors and operating systems
+.DS_Store
+.idea/
+.vscode/
