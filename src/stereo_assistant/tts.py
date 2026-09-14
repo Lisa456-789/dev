@@ -14,7 +14,7 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
-from .config import CloudTTSConfig
+from .config import CloudTTSConfig, TTSConfig
 
 
 LOGGER = logging.getLogger(__name__)
@@ -28,6 +28,12 @@ class AudioSynthesizer:
         self.cache_dir = cache_dir
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._baidu_client = None
+        self._baidu_lock = threading.Lock()
+        self._ali_token = None
+        self._ali_token_expires_at = 0.0
+        self._ali_lock = threading.Lock()
+        self._text_locks: dict[str, threading.Lock] = {}
+        self._text_locks_guard = threading.Lock()
 
     def cached_path(self, text: str) -> Path | None:
         digest = hashlib.md5(text.encode("utf-8")).hexdigest()
@@ -41,7 +47,13 @@ class AudioSynthesizer:
         cached = self.cached_path(text)
         if cached is not None:
             return cached
-        return self._synthesize_baidu(text) or self._synthesize_ali(text)
+        with self._text_locks_guard:
+            text_lock = self._text_locks.setdefault(text, threading.Lock())
+        with text_lock:
+            cached = self.cached_path(text)
+            if cached is not None:
+                return cached
+            return self._synthesize_baidu(text) or self._synthesize_ali(text)
 
     @property
     def available_providers(self) -> tuple[str, ...]:
@@ -71,11 +83,13 @@ class AudioSynthesizer:
             if self._baidu_client is None:
                 from aip import AipSpeech
 
-                self._baidu_client = AipSpeech(
-                    self._config.baidu_app_id,
-                    self._config.baidu_api_key,
-                    self._config.baidu_secret_key,
-                )
+                with self._baidu_lock:
+                    if self._baidu_client is None:
+                        self._baidu_client = AipSpeech(
+                            self._config.baidu_app_id,
+                            self._config.baidu_api_key,
+                            self._config.baidu_secret_key,
+                        )
             result = self._baidu_client.synthesis(
                 text,
                 "zh",
@@ -97,10 +111,15 @@ class AudioSynthesizer:
             from nls import NlsSpeechSynthesizer
             from nls.token import getToken
 
-            token = getToken(
-                self._config.ali_access_key_id,
-                self._config.ali_access_key_secret,
-            )
+            with self._ali_lock:
+                now = time.monotonic()
+                if self._ali_token is None or now >= self._ali_token_expires_at:
+                    self._ali_token = getToken(
+                        self._config.ali_access_key_id,
+                        self._config.ali_access_key_secret,
+                    )
+                    self._ali_token_expires_at = now + 3500
+                token = self._ali_token
             audio = bytearray()
 
             def on_data(data, *_args):
@@ -147,8 +166,9 @@ class AudioSynthesizer:
 class TTSEngine:
     """Play cached speech by priority while generating misses in the background."""
 
-    def __init__(self, synthesizer: AudioSynthesizer) -> None:
+    def __init__(self, synthesizer: AudioSynthesizer, config: TTSConfig) -> None:
         self._synthesizer = synthesizer
+        self._config = config
         self._queue: queue.PriorityQueue[tuple[int, int, str, bool]] = (
             queue.PriorityQueue()
         )
@@ -169,8 +189,19 @@ class TTSEngine:
             daemon=True,
         )
         self._worker.start()
+        self._warmup_done = threading.Event()
+        self._warmup_thread: threading.Thread | None = None
         providers = "、".join(synthesizer.available_providers) or "无云端服务"
         LOGGER.info("TTS 已启动：%s；缓存 %d 条", providers, self._cache_count())
+        if config.warmup_enabled and config.warmup_phrases:
+            self._warmup_thread = threading.Thread(
+                target=self._warmup_loop,
+                name="tts-warmup",
+                daemon=True,
+            )
+            self._warmup_thread.start()
+        else:
+            self._warmup_done.set()
 
     def speak(self, text: str, priority: int = 2) -> None:
         if not text or not self._running.is_set():
@@ -222,6 +253,38 @@ class TTSEngine:
         if priority == 0:
             self._interrupt_playback()
         self._queue.put((priority, next(self._sequence), text, path is None))
+
+    def _warmup_loop(self) -> None:
+        started = time.monotonic()
+        generated = 0
+        LOGGER.info("TTS 后台预热开始：%d 条高频完整播报", len(self._config.warmup_phrases))
+        try:
+            for phrase in self._config.warmup_phrases:
+                if not self._running.is_set():
+                    break
+                if self._synthesizer.cached_path(phrase) is not None:
+                    continue
+                try:
+                    future = self._executor.submit(self._synthesizer.synthesize, phrase)
+                    if future.result() is not None:
+                        generated += 1
+                except RuntimeError:
+                    break
+                except Exception:
+                    LOGGER.warning("TTS 预热失败：%s", phrase, exc_info=True)
+                if self._config.warmup_delay_seconds:
+                    time.sleep(self._config.warmup_delay_seconds)
+        finally:
+            self._warmup_done.set()
+            LOGGER.info(
+                "TTS 后台预热结束：新增 %d 条，耗时 %.1fs",
+                generated,
+                time.monotonic() - started,
+            )
+
+    def wait_until_warm(self, timeout: float | None = None) -> bool:
+        """Wait for warmup completion; intended for health checks and tests."""
+        return self._warmup_done.wait(timeout)
 
     def _play_file(self, path: Path) -> bool:
         with self._playback_lock:
@@ -323,6 +386,9 @@ class TTSEngine:
         self._interrupt_playback()
         self._executor.shutdown(wait=False, cancel_futures=True)
         self._worker.join(timeout=1.0)
+        if self._warmup_thread is not None:
+            self._warmup_thread.join(timeout=1.0)
+            self._warmup_thread = None
 
     def __enter__(self) -> "TTSEngine":
         return self

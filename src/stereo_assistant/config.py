@@ -24,6 +24,20 @@ DANGER_CLASSES: Mapping[str, str] = {
     "fire hydrant": "消防栓",
 }
 
+DEFAULT_TTS_WARMUP_PHRASES = (
+    "前方行人，约50厘米",
+    "前方行人，约1米",
+    "前方行人，约2米",
+    "左前方行人，约1米",
+    "右前方行人，约1米",
+    "前方汽车，约1米",
+    "前方汽车，约2米",
+    "前方自行车，约1米",
+    "前方摩托车，约1米",
+    "前方椅子，约1米",
+    "前方行人靠近中，约1米",
+)
+
 
 def _load_env_file(path: Path) -> None:
     """Load simple KEY=VALUE pairs without overriding process variables."""
@@ -111,6 +125,10 @@ class DepthConfig:
 class DetectionConfig:
     confidence: float = 0.4
     every_n_frames: int = 3
+    image_size: int = 640
+    async_enabled: bool = True
+    queue_size: int = 2
+    max_result_age_seconds: float = 1.0
     classes: Mapping[str, str] = field(default_factory=lambda: dict(DANGER_CLASSES))
 
     def __post_init__(self) -> None:
@@ -118,6 +136,10 @@ class DetectionConfig:
             raise ValueError("confidence 必须在 (0, 1] 范围内")
         if self.every_n_frames < 1:
             raise ValueError("every_n_frames 必须大于等于 1")
+        if self.image_size <= 0 or self.queue_size < 1:
+            raise ValueError("YOLO 图像尺寸和队列长度必须大于 0")
+        if self.max_result_age_seconds <= 0:
+            raise ValueError("YOLO 结果有效期必须大于 0")
 
 
 @dataclass(frozen=True)
@@ -152,6 +174,49 @@ class CloudTTSConfig:
 
 
 @dataclass(frozen=True)
+class TTSConfig:
+    warmup_enabled: bool = True
+    warmup_delay_seconds: float = 0.05
+    warmup_phrases: tuple[str, ...] = DEFAULT_TTS_WARMUP_PHRASES
+
+    def __post_init__(self) -> None:
+        if self.warmup_delay_seconds < 0:
+            raise ValueError("TTS 预热间隔不能为负")
+
+
+@dataclass(frozen=True)
+class PipelineConfig:
+    buffer_size: int = 2
+    result_timeout_seconds: float = 0.5
+    shutdown_timeout_seconds: float = 1.5
+    watchdog_enabled: bool = True
+    watchdog_warning_seconds: float = 0.5
+    watchdog_failure_seconds: float = 2.0
+    watchdog_poll_seconds: float = 0.1
+
+    def __post_init__(self) -> None:
+        if self.buffer_size < 1:
+            raise ValueError("流水线缓冲区必须大于 0")
+        if self.result_timeout_seconds <= 0 or self.shutdown_timeout_seconds <= 0:
+            raise ValueError("流水线超时必须大于 0")
+        if not 0 < self.watchdog_warning_seconds < self.watchdog_failure_seconds:
+            raise ValueError("看门狗告警时间必须小于故障时间")
+        if self.watchdog_poll_seconds <= 0:
+            raise ValueError("看门狗检查间隔必须大于 0")
+
+
+@dataclass(frozen=True)
+class MonitoringConfig:
+    enabled: bool = True
+    log_interval_frames: int = 30
+    sample_window: int = 60
+
+    def __post_init__(self) -> None:
+        if self.log_interval_frames < 1 or self.sample_window < 2:
+            raise ValueError("性能日志间隔必须大于 0，采样窗口至少为 2")
+
+
+@dataclass(frozen=True)
 class AppConfig:
     paths: PathsConfig
     camera: CameraConfig
@@ -159,6 +224,9 @@ class AppConfig:
     detection: DetectionConfig
     speech: SpeechConfig
     cloud_tts: CloudTTSConfig
+    tts: TTSConfig
+    pipeline: PipelineConfig
+    monitoring: MonitoringConfig
 
     @classmethod
     def load(cls, env_file: Path | None = None) -> "AppConfig":
@@ -191,6 +259,10 @@ class AppConfig:
         detection = DetectionConfig(
             confidence=_float_env("YOLO_CONFIDENCE", 0.4),
             every_n_frames=_int_env("YOLO_EVERY_N_FRAMES", 3),
+            image_size=_int_env("YOLO_IMAGE_SIZE", 640),
+            async_enabled=_bool_env("YOLO_ASYNC_ENABLED", True),
+            queue_size=_int_env("YOLO_QUEUE_SIZE", 2),
+            max_result_age_seconds=_float_env("YOLO_MAX_RESULT_AGE_SECONDS", 1.0),
         )
         speech = SpeechConfig(
             cooldown_seconds=_float_env("SPEECH_COOLDOWN_SECONDS", 3.0),
@@ -206,4 +278,39 @@ class AppConfig:
             ali_app_key=os.environ.get("ALI_APP_KEY", ""),
             ali_region_id=os.environ.get("ALI_REGION_ID", "cn-shanghai"),
         )
-        return cls(paths, camera, depth, detection, speech, cloud_tts)
+        warmup_value = os.environ.get("TTS_WARMUP_PHRASES", "")
+        warmup_phrases = (
+            tuple(item.strip() for item in warmup_value.split("|") if item.strip())
+            if warmup_value
+            else DEFAULT_TTS_WARMUP_PHRASES
+        )
+        tts = TTSConfig(
+            warmup_enabled=_bool_env("TTS_WARMUP_ENABLED", True),
+            warmup_delay_seconds=_float_env("TTS_WARMUP_DELAY_SECONDS", 0.05),
+            warmup_phrases=warmup_phrases,
+        )
+        pipeline = PipelineConfig(
+            buffer_size=_int_env("PIPELINE_BUFFER_SIZE", 2),
+            result_timeout_seconds=_float_env("PIPELINE_RESULT_TIMEOUT_SECONDS", 0.5),
+            shutdown_timeout_seconds=_float_env("PIPELINE_SHUTDOWN_TIMEOUT_SECONDS", 1.5),
+            watchdog_enabled=_bool_env("WATCHDOG_ENABLED", True),
+            watchdog_warning_seconds=_float_env("WATCHDOG_WARNING_SECONDS", 0.5),
+            watchdog_failure_seconds=_float_env("WATCHDOG_FAILURE_SECONDS", 2.0),
+            watchdog_poll_seconds=_float_env("WATCHDOG_POLL_SECONDS", 0.1),
+        )
+        monitoring = MonitoringConfig(
+            enabled=_bool_env("PERFORMANCE_MONITOR_ENABLED", True),
+            log_interval_frames=_int_env("PERFORMANCE_LOG_INTERVAL_FRAMES", 30),
+            sample_window=_int_env("PERFORMANCE_SAMPLE_WINDOW", 60),
+        )
+        return cls(
+            paths=paths,
+            camera=camera,
+            depth=depth,
+            detection=detection,
+            speech=speech,
+            cloud_tts=cloud_tts,
+            tts=tts,
+            pipeline=pipeline,
+            monitoring=monitoring,
+        )

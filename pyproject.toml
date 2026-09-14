@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stereo-vision-assistant"
-version = "0.2.0"
+version = "0.3.0"
 description = "Raspberry Pi stereo depth, YOLO detection and Chinese speech assistant"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -21,6 +21,7 @@ cloud = [
     "alibabacloud-nls-python-sdk>=1.0.2",
 ]
 vision = ["opencv-contrib-python>=4.8"]
+monitoring = ["psutil>=5.9"]
 dev = [
     "pytest>=8.0",
     "ruff>=0.6",

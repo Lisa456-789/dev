@@ -25,3 +25,12 @@ class Observation:
 class Announcement:
     text: str
     priority: int
+
+
+@dataclass(frozen=True)
+class DetectionBatch:
+    frame_id: int
+    detections: tuple[Detection, ...]
+    submitted_at: float
+    completed_at: float
+    inference_seconds: float

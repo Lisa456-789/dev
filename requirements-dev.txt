@@ -1,1 +1,1 @@
--e .[cloud,vision,dev]
+-e .[cloud,vision,monitoring,dev]

@@ -1,2 +1,2 @@
 # Raspberry Pi OS: first install python3-picamera2 and python3-opencv with apt.
--e .[cloud]
+-e .[cloud,monitoring]

@@ -1,16 +1,17 @@
-"""Main stereo perception application."""
+"""Main application orchestration for the asynchronous vision pipeline."""
 
 from __future__ import annotations
 
 import logging
-import time
+import queue
 
 from .announcements import AnnouncementPlanner
 from .camera import StereoCamera
 from .config import AppConfig
 from .depth import DepthEstimator
 from .detection import YOLODetector
-from .models import Observation
+from .performance import PerformanceMonitor
+from .pipeline import ProcessedFrame, VisionPipeline
 from .tts import AudioSynthesizer, TTSEngine
 
 
@@ -21,83 +22,115 @@ class StereoAssistant:
     def __init__(self, config: AppConfig, quiet: bool = False) -> None:
         self.config = config
         self.quiet = quiet
-        self.camera: StereoCamera | None = None
+        self.pipeline: VisionPipeline | None = None
         self.tts: TTSEngine | None = None
-        self._last_detections = []
-        self._frame_count = 0
-        self._fps = 0.0
-        self._fps_started = time.monotonic()
+        self.monitor = PerformanceMonitor(config.monitoring)
 
     def run(self, headless: bool = False) -> None:
         import cv2
 
         LOGGER.info(
-            "启动双目视觉助手：%s / %s",
+            "启动双目视觉助手：异步流水线 / %s / %s",
             "无窗口" if headless else "GUI",
             "静音" if self.quiet else "语音",
         )
-        self.camera = StereoCamera(self.config.camera, self.config.paths.calibration)
+        window_created = False
+        camera: StereoCamera | None = None
+        detector: YOLODetector | None = None
         try:
-            depth = DepthEstimator(
-                self.camera.focal_px,
-                self.camera.baseline_mm,
-                self.config.depth,
-            )
-            detector = YOLODetector(self.config.paths.model, self.config.detection)
-            planner = AnnouncementPlanner(self.config.camera, self.config.speech)
+            # Start cache warmup before hardware/model initialization so both overlap.
             if not self.quiet:
                 self.tts = TTSEngine(
                     AudioSynthesizer(
                         self.config.cloud_tts, self.config.paths.tts_cache
-                    )
+                    ),
+                    self.config.tts,
                 )
+
+            camera = StereoCamera(self.config.camera, self.config.paths.calibration)
+            depth = DepthEstimator(
+                camera.focal_px,
+                camera.baseline_mm,
+                self.config.depth,
+            )
+            detector = YOLODetector(
+                self.config.paths.model,
+                self.config.detection,
+            )
+            planner = AnnouncementPlanner(self.config.camera, self.config.speech)
+            self.pipeline = VisionPipeline(
+                camera=camera,
+                depth=depth,
+                detector=detector,
+                detection_config=self.config.detection,
+                pipeline_config=self.config.pipeline,
+                monitor=self.monitor,
+                include_visuals=not headless,
+            )
+            camera = None
+            detector = None
+
             if not headless:
                 cv2.namedWindow("Stereo Assistant", cv2.WINDOW_NORMAL)
-        except Exception:
-            self.close()
-            raise
+                window_created = True
+            self.pipeline.start()
 
-        try:
             while True:
-                frame_started = time.monotonic()
-                left, right, gray_left, gray_right = self.camera.capture_rectified()
-                depth.compute(gray_left, gray_right)
-
-                if self._frame_count % self.config.detection.every_n_frames == 0:
-                    self._last_detections = detector.detect(left)
-                observations = [
-                    Observation(detection, depth.depth_in_box(detection.box))
-                    for detection in self._last_detections
-                ]
+                try:
+                    frame = self.pipeline.get(
+                        timeout=self.config.pipeline.result_timeout_seconds
+                    )
+                except queue.Empty:
+                    self.pipeline.raise_if_failed()
+                    continue
 
                 if self.tts is not None:
-                    for message in planner.plan(observations):
-                        LOGGER.info("播报 P%d：%s", message.priority, message.text)
-                        self.tts.speak(message.text, message.priority)
+                    with self.monitor.measure("announce"):
+                        for message in planner.plan(frame.observations):
+                            LOGGER.info("播报 P%d：%s", message.priority, message.text)
+                            self.tts.speak(message.text, message.priority)
 
-                self._update_fps()
                 if not headless:
-                    dashboard = self._render_dashboard(left, right, depth, observations)
-                    cv2.imshow("Stereo Assistant", dashboard)
+                    with self.monitor.measure("visualization"):
+                        dashboard = self._render_dashboard(frame)
+                        cv2.imshow("Stereo Assistant", dashboard)
                     if cv2.waitKey(1) & 0xFF == ord("q"):
                         break
-                else:
-                    elapsed = time.monotonic() - frame_started
-                    if elapsed < 0.05:
-                        time.sleep(0.05 - elapsed)
         except KeyboardInterrupt:
             LOGGER.info("收到退出信号")
         finally:
-            if not headless:
+            if window_created:
                 cv2.destroyAllWindows()
-            self.close()
+            if self.pipeline is not None:
+                self.pipeline.close()
+                self.pipeline = None
+            else:
+                if detector is not None:
+                    detector.close()
+                if camera is not None:
+                    camera.close()
+            if self.tts is not None:
+                self.tts.close()
+                self.tts = None
 
-    def _render_dashboard(self, left, right, depth, observations):
+    def _render_dashboard(self, frame: ProcessedFrame):
         import cv2
         import numpy as np
 
-        annotated = left.copy()
-        for item in observations:
+        if any(
+            value is None
+            for value in (
+                frame.left,
+                frame.right,
+                frame.disparity,
+                frame.depth_map,
+                frame.depth_mask,
+            )
+        ):
+            raise ValueError("GUI 模式缺少可视化帧数据")
+
+        annotated = frame.left.copy()
+        for item in frame.observations:
             detection = item.detection
             x1, y1, x2, y2 = map(int, detection.box)
             distance = item.distance_mm
@@ -118,10 +151,21 @@ class StereoAssistant:
                 2,
             )
 
-        top = np.hstack((annotated, right))
-        bottom = np.hstack(
-            (depth.disparity_visualization(), depth.depth_visualization())
-        )
+        disparity_image = cv2.normalize(
+            frame.disparity, None, 0, 255, cv2.NORM_MINMAX
+        ).astype(np.uint8)
+        disparity_image[~frame.depth_mask] = 0
+        disparity_image = cv2.applyColorMap(disparity_image, cv2.COLORMAP_JET)
+
+        clipped_depth = np.clip(frame.depth_map, 0, 4000)
+        depth_image = cv2.normalize(
+            clipped_depth, None, 0, 255, cv2.NORM_MINMAX
+        ).astype(np.uint8)
+        depth_image[~frame.depth_mask] = 0
+        depth_image = cv2.applyColorMap(depth_image, cv2.COLORMAP_TURBO)
+
+        top = np.hstack((annotated, frame.right))
+        bottom = np.hstack((disparity_image, depth_image))
         width, height = self.config.camera.width, self.config.camera.height
         for index, label in enumerate(("Left + YOLO", "Right")):
             cv2.putText(
@@ -143,10 +187,15 @@ class StereoAssistant:
                 (0, 255, 255),
                 1,
             )
+
+        snapshot = self.monitor.snapshot()
+        resource_text = f"FPS:{snapshot.fps:.1f}"
+        if snapshot.cpu_percent is not None:
+            resource_text += f" CPU:{snapshot.cpu_percent:.0f}%"
         cv2.putText(
             bottom,
-            f"FPS:{self._fps:.1f}",
-            (width * 2 - 100, height - 8),
+            resource_text,
+            (width * 2 - 190, height - 8),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.4,
             (200, 200, 200),
@@ -154,19 +203,10 @@ class StereoAssistant:
         )
         return np.vstack((top, bottom))
 
-    def _update_fps(self) -> None:
-        self._frame_count += 1
-        if self._frame_count % 30:
-            return
-        now = time.monotonic()
-        self._fps = 30 / max(now - self._fps_started, 1e-6)
-        self._fps_started = now
-        LOGGER.debug("FPS %.1f", self._fps)
-
     def close(self) -> None:
+        if self.pipeline is not None:
+            self.pipeline.close()
+            self.pipeline = None
         if self.tts is not None:
             self.tts.close()
             self.tts = None
-        if self.camera is not None:
-            self.camera.close()
-            self.camera = None
